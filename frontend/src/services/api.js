@@ -1,22 +1,21 @@
 /**
- * VaakSetu API service
+ * VaakSetu API service — matches backend/app/routes/api_routes.py (Rithvik)
+ * Used by Raghav's adapter (pages/core/coreUtils.js) and Jaiyaanth's screens.
  * ------------------------------------------------------------
- * Real backend:  http://localhost:8000/api/*  (FastAPI / Python)
- * Mock fallback: if the backend is unreachable, every call returns
- *                realistic sample data so the UI always works.
+ * Real backend:  http://localhost:8000/api/*
+ * Mock fallback: if the backend is unreachable, calls return sample data.
  *
- * Settings (put in frontend/.env.local – never committed):
+ * Settings (frontend/.env.local – never committed):
  *   VITE_API_URL=http://localhost:8000/api
  *   VITE_USE_MOCK=auto    # auto | true | false
- *     auto  = try real backend, fall back to mock if it's offline (default)
- *     true  = always use mock data
- *     false = always use real backend, show real errors
  */
 
 const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8000/api').replace(/\/+$/, '');
 const MOCK_SETTING = String(import.meta.env.VITE_USE_MOCK ?? 'auto').toLowerCase();
-const REQUEST_TIMEOUT_MS = 10000;
+const REQUEST_TIMEOUT_MS = 15000;
+const AI_TIMEOUT_MS = 45000; // Gnani + Gemini calls can be slow
 const RETRY_BACKEND_AFTER_MS = 30000;
+const USER_STORAGE_KEY = 'vaaksetu:user:v1';
 
 export class ApiError extends Error {
   constructor(message, status = 0, details = null) {
@@ -24,6 +23,7 @@ export class ApiError extends Error {
     this.name = 'ApiError';
     this.status = status;
     this.details = details;
+    this.isNetwork = false;
   }
 }
 
@@ -73,28 +73,30 @@ function markBackendUp() {
 function shouldSkipBackend() {
   if (MOCK_SETTING === 'true') return true;
   if (MOCK_SETTING === 'false') return false;
-  // In auto mode, after a failure, wait a bit before trying the real backend again
   return backendDownSince !== null && Date.now() - backendDownSince < RETRY_BACKEND_AFTER_MS;
 }
 
-/* ---------------- Core request helper ---------------- */
+/* ---------------- Small helpers ---------------- */
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const enc = (value) => encodeURIComponent(String(value));
+const withTimeout = (promise, ms) => Promise.race([promise, delay(ms)]);
 
 async function runMock(mock) {
-  await delay(250 + Math.random() * 350); // feels like a real network call
+  await delay(250 + Math.random() * 350);
   return typeof mock === 'function' ? mock() : mock;
 }
 
-/**
- * @param {string} path      e.g. '/recognize'
- * @param {object} options   { method, json, form, query, mock }
- *   json  – object sent as JSON body
- *   form  – FormData body (for audio uploads)
- *   query – object turned into ?key=value
- *   mock  – value or function returning the mock response
- *           (null is allowed and means "no server data, use local fallback")
- */
-async function request(path, { method = 'GET', json, form, query, mock } = {}) {
+/** Same lookup Raghav's screens use, so we talk about the same user. */
+function readFrontendUserId() {
+  try {
+    return window.localStorage.getItem('vaaksetu.userId') || window.localStorage.getItem('userId') || 'demo-user';
+  } catch {
+    return 'demo-user';
+  }
+}
+
+/* ---------------- Low-level fetch ---------------- */
+async function fetchJson(path, { method = 'GET', json, form, query, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const url = new URL(API_BASE + path, window.location.origin);
   if (query) {
     Object.entries(query).forEach(([key, value]) => {
@@ -102,13 +104,8 @@ async function request(path, { method = 'GET', json, form, query, mock } = {}) {
     });
   }
 
-  if (shouldSkipBackend()) {
-    if (mock === undefined) throw new ApiError(`No mock data available for ${method} ${path}`);
-    return runMock(mock);
-  }
-
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   let res;
   try {
@@ -120,16 +117,13 @@ async function request(path, { method = 'GET', json, form, query, mock } = {}) {
     });
   } catch (err) {
     clearTimeout(timer);
-    // Network error or timeout → backend is offline
-    if (MOCK_SETTING !== 'false' && mock !== undefined) {
-      markBackendDown();
-      return runMock(mock);
-    }
-    throw new ApiError(
+    const error = new ApiError(
       err.name === 'AbortError' ? `Request timed out: ${method} ${path}` : `Network error: ${method} ${path}`,
       0,
       err,
     );
+    error.isNetwork = true;
+    throw error;
   }
   clearTimeout(timer);
   markBackendUp();
@@ -142,14 +136,161 @@ async function request(path, { method = 'GET', json, form, query, mock } = {}) {
     } catch {
       /* not JSON – keep raw text */
     }
-    throw new ApiError(`${method} ${path} failed with status ${res.status}`, res.status, details);
+    const detail = details && typeof details === 'object' ? details.detail : details;
+    throw new ApiError(
+      `${method} ${path} failed (${res.status})${typeof detail === 'string' && detail ? `: ${detail}` : ''}`,
+      res.status,
+      details,
+    );
   }
 
   if (res.status === 204) return null;
   const contentType = res.headers.get('content-type') || '';
-  if (contentType.startsWith('audio/')) return res.blob();
   if (contentType.includes('application/json')) return res.json();
+  if (contentType.startsWith('audio/')) return res.blob();
   return res.text();
+}
+
+/* ---------------- Users: the backend needs a profile before most calls ---------------- */
+const resolvedUserIds = new Map(); // frontend id -> backend id
+const pendingUsers = new Map();
+const resolveUserId = (id) => resolvedUserIds.get(id) || id;
+
+function readLocalProfile() {
+  try {
+    const raw = window.localStorage.getItem(USER_STORAGE_KEY);
+    const saved = raw ? JSON.parse(raw) : {};
+    const profile = saved.profile || {};
+    let name = profile.name;
+    try {
+      name = name || window.localStorage.getItem('vaaksetu.userName') || window.localStorage.getItem('userName');
+    } catch {
+      /* ignore */
+    }
+    return {
+      name,
+      caregiverName: profile.caregiverName,
+      caregiverPhone: profile.caregiverPhone,
+      language: saved.language,
+      voice: saved.voice,
+      speed: saved.speed,
+    };
+  } catch {
+    return {};
+  }
+}
+
+function buildProfilePayload({
+  id,
+  name,
+  language,
+  voice,
+  speed,
+  caregiverName,
+  caregiverPhone,
+  caregiverRelation,
+  caregivers,
+} = {}) {
+  let list = [];
+  if (Array.isArray(caregivers)) list = caregivers;
+  else if (caregiverName || caregiverPhone) {
+    list = [{ name: caregiverName, relation: caregiverRelation, phone: caregiverPhone }];
+  }
+  return {
+    id: id || null,
+    name: String(name || '').trim() || 'VaakSetu user',
+    language: language || 'en-IN',
+    voice: voice || 'female',
+    speed: Number(speed) || 1,
+    condition: 'dysarthria',
+    consent_given: true,
+    caregivers: list.map((c) => ({
+      name: c?.name || 'Caregiver',
+      relation: c?.relation || '',
+      phone: c?.phone || '',
+    })),
+  };
+}
+
+/** Makes sure the backend knows this user; creates the profile if needed. Returns the backend user id. */
+export async function ensureUser(userId) {
+  if (!userId) throw new ApiError('A userId is required for this request.');
+  if (resolvedUserIds.has(userId)) return resolvedUserIds.get(userId);
+
+  if (!pendingUsers.has(userId)) {
+    const job = (async () => {
+      try {
+        const existing = await fetchJson(`/users/${enc(userId)}`);
+        return existing?.user?.id || userId;
+      } catch (err) {
+        if (err.status !== 404) throw err;
+      }
+      const local = readLocalProfile();
+      let created;
+      try {
+        created = await fetchJson('/users/profile', {
+          method: 'POST',
+          json: buildProfilePayload({ ...local, id: userId }),
+        });
+      } catch (err) {
+        if (err.isNetwork) throw err;
+        // Backend may not accept a custom id for a new user – let it choose one.
+        created = await fetchJson('/users/profile', {
+          method: 'POST',
+          json: buildProfilePayload({ ...local, id: null }),
+        });
+      }
+      const backendId = created?.user?.id || userId;
+      console.info(`[VaakSetu API] Created backend profile for '${userId}' (backend id: ${backendId}).`);
+      return backendId;
+    })();
+    pendingUsers.set(userId, job);
+  }
+
+  const promise = pendingUsers.get(userId);
+  try {
+    const backendId = await promise;
+    resolvedUserIds.set(userId, backendId);
+    return backendId;
+  } finally {
+    if (pendingUsers.get(userId) === promise) pendingUsers.delete(userId);
+  }
+}
+
+/* ---------------- Main request helper ---------------- */
+/**
+ * path / json / form may be functions of the backend user id, e.g. (uid) => `/history/${uid}`
+ *   mock         – value or function used when the backend is offline
+ *   userId       – the frontend user id (mapped to the backend id)
+ *   requireUser  – create the backend profile first if it doesn't exist
+ *   mockOnStatus – HTTP statuses that should also fall back to mock data
+ */
+async function request(path, { mock, userId, requireUser = false, mockOnStatus = [], json, form, ...opts } = {}) {
+  if (shouldSkipBackend()) {
+    if (mock === undefined) throw new ApiError(`No mock data available for ${typeof path === 'string' ? path : 'this call'}`);
+    return runMock(mock);
+  }
+
+  try {
+    let uid = userId;
+    if (userId !== undefined && userId !== null) {
+      uid = requireUser ? await ensureUser(userId) : resolveUserId(userId);
+    }
+    const build = (value) => (typeof value === 'function' ? value(uid) : value);
+    return await fetchJson(build(path), { ...opts, json: build(json), form: build(form) });
+  } catch (err) {
+    if (err instanceof ApiError && mock !== undefined && MOCK_SETTING !== 'false') {
+      if (err.isNetwork) {
+        markBackendDown();
+        return runMock(mock);
+      }
+      if (mockOnStatus.includes(err.status)) {
+        console.warn(`[VaakSetu API] ${err.message} – using sample data for this call.`);
+        return runMock(mock);
+      }
+    }
+    throw err;
+  }
 }
 
 /* ---------------- Mock data ---------------- */
@@ -202,140 +343,322 @@ function audioFileName(blob, base) {
   if (type.includes('mp4') || type.includes('m4a')) return `${base}.m4a`; // iPhone Safari
   if (type.includes('ogg')) return `${base}.ogg`;
   if (type.includes('wav')) return `${base}.wav`;
+  if (type.includes('mpeg') || type.includes('mp3')) return `${base}.mp3`;
   return `${base}.webm`; // Chrome / Android
+}
+
+function normalizeGuesses(guesses) {
+  if (!Array.isArray(guesses)) return [];
+  return guesses.map((g) =>
+    typeof g === 'string'
+      ? { text: g, confidence: null }
+      : { ...g, text: g?.text ?? g?.phrase_text ?? g?.phrase ?? '' },
+  );
+}
+
+function normalizeHistory(items) {
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => ({
+    ...item,
+    text: item?.text ?? item?.chosen_text ?? item?.chosen ?? item?.transcript ?? '',
+    created_at: item?.created_at ?? item?.createdAt ?? item?.timestamp ?? null,
+  }));
+}
+
+/* ---------------- Gnani TTS audio (comes back from /talk/confirm) ---------------- */
+const ttsCache = new Map(); // text -> { base64, mime }
+const pendingTts = new Map(); // text -> confirm request still running
+const ttsKey = (text) => String(text || '').trim().toLowerCase();
+
+function rememberTts(text, data) {
+  if (!text || !data?.tts_audio_base64) return;
+  ttsCache.set(ttsKey(text), { base64: data.tts_audio_base64, mime: data.tts_mime || 'audio/wav' });
+  if (ttsCache.size > 50) ttsCache.delete(ttsCache.keys().next().value);
+}
+
+function cachedTtsSrc(text) {
+  const cached = ttsCache.get(ttsKey(text));
+  return cached ? `data:${cached.mime};base64,${cached.base64}` : null;
+}
+
+let currentAudio = null;
+
+async function playAudioSrc(src) {
+  try {
+    currentAudio?.pause();
+    const audio = new Audio(src);
+    currentAudio = audio;
+    await new Promise((resolve, reject) => {
+      audio.onended = resolve;
+      audio.onpause = resolve;
+      audio.onerror = reject;
+      audio.play().catch(reject);
+    });
+    return true;
+  } catch (err) {
+    console.warn('[VaakSetu API] Could not play audio.', err);
+    return false;
+  }
+}
+
+/** Play the Gnani audio inside a /talk/confirm response. Resolves true if it played. */
+export function playTtsFromResponse(data) {
+  if (!data?.tts_audio_base64) return Promise.resolve(false);
+  return playAudioSrc(`data:${data.tts_mime || 'audio/wav'};base64,${data.tts_audio_base64}`);
+}
+
+/* ---------------- /talk/confirm request ---------------- */
+function confirmRequest({ transcriptId, utteranceId, chosenText, phraseId, isUrgent, userId, audioBlob }) {
+  const uttId = utteranceId || transcriptId;
+  return request('/talk/confirm', {
+    method: 'POST',
+    userId: userId || readFrontendUserId(),
+    requireUser: true,
+    timeoutMs: AI_TIMEOUT_MS,
+    form: (uid) => {
+      const form = new FormData();
+      form.append('user_id', uid);
+      form.append('chosen_text', chosenText);
+      if (uttId && !String(uttId).startsWith('mock_')) form.append('utterance_id', uttId);
+      if (phraseId) form.append('phrase_id', phraseId);
+      if (isUrgent !== undefined && isUrgent !== null) form.append('is_urgent', String(Boolean(isUrgent)));
+      if (audioBlob) form.append('audio', audioBlob, audioFileName(audioBlob, 'confirm'));
+      return form;
+    },
+    mock: () => {
+      mockStore.history.unshift({ id: newId('h'), text: chosenText, created_at: new Date().toISOString() });
+      return {
+        phrase: { text: chosenText },
+        source: 'confirmed',
+        learned_new_sample: false,
+        tts_audio_base64: null,
+        tts_mime: null,
+        tts_fallback: 'browser_speech_synthesis',
+        alert_triggered: false,
+        alert: null,
+      };
+    },
+  });
 }
 
 /* ---------------- Public API ---------------- */
 export const api = {
-  /** GET /api/health → { status: 'ok' } */
+  /** GET /api/health */
   health: () => request('/health', { mock: { status: 'ok', mode: 'mock' } }),
 
-  /**
-   * POST /api/recognize  (multipart: audio, language, user_id)
-   * → { transcript_id, guesses: [{ text, confidence }, ...3] }
-   */
-  recognize: ({ audioBlob, language = 'hi-IN', userId }) => {
-    const form = new FormData();
-    form.append('audio', audioBlob, audioFileName(audioBlob, 'speech'));
-    form.append('language', language);
-    if (userId) form.append('user_id', userId);
-    return request('/recognize', {
+  /** POST /api/users/profile – create/update the user and their caregivers */
+  saveProfile: async (profile = {}) => {
+    const frontendId = profile.userId;
+    const data = await request('/users/profile', {
       method: 'POST',
-      form,
-      mock: () => ({ transcript_id: newId('tr'), guesses: mockGuesses(language) }),
+      json: buildProfilePayload({ ...profile, id: frontendId ? resolveUserId(frontendId) : profile.id }),
+      mock: () => ({ user: { id: frontendId || newId('u'), name: profile.name }, caregivers: [] }),
     });
+    if (frontendId && data?.user?.id) resolvedUserIds.set(frontendId, data.user.id);
+    return data;
   },
 
-  /**
-   * POST /api/feedback  { transcript_id, chosen_text, was_correct, user_id, language }
-   * Tells the model which guess was right, so it learns. → { ok: true }
-   */
-  confirmGuess: ({ transcriptId, chosenText, wasCorrect = true, userId, language }) =>
-    request('/feedback', {
-      method: 'POST',
-      json: { transcript_id: transcriptId, chosen_text: chosenText, was_correct: wasCorrect, user_id: userId, language },
-      mock: () => {
-        mockStore.history.unshift({
-          id: newId('h'),
-          text: chosenText,
-          language,
-          was_correct: wasCorrect,
-          created_at: new Date().toISOString(),
-        });
-        return { ok: true };
-      },
+  /** GET /api/users/{user_id} */
+  getProfile: ({ userId }) =>
+    request((uid) => `/users/${enc(uid)}`, {
+      userId,
+      mock: () => ({ user: { id: userId }, caregivers: [] }),
+    }),
+
+  /** DELETE /api/users/{user_id} – deletes all of this user's data on the server */
+  deleteUser: async ({ userId }) => {
+    const data = await request((uid) => `/users/${enc(uid)}`, {
+      method: 'DELETE',
+      userId,
+      mock: { deleted: true, user_id: userId },
+    });
+    resolvedUserIds.delete(userId);
+    return data;
+  },
+
+  /** Same as deleteUser – the name Raghav's Settings screen uses */
+  deleteUserData: ({ userId }) =>
+    api.deleteUser({ userId }).catch((err) => {
+      if (err.status === 404) return { deleted: true, user_id: userId, note: 'no server data' };
+      throw err;
     }),
 
   /**
-   * POST /api/enrol  (multipart: audio, phrase_id, phrase_text, language, user_id)
-   * → { ok, phrase_id, samples_recorded }
+   * POST /api/talk/recognize  (form: user_id, audio, language)
+   * → { utterance_id, transcript_id, transcript, guesses: [{ text, ... }] }
    */
-  enrolPhrase: ({ audioBlob, phraseId, phraseText, language = 'hi-IN', userId }) => {
-    const form = new FormData();
-    form.append('audio', audioBlob, audioFileName(audioBlob, `phrase_${phraseId}`));
-    form.append('phrase_id', phraseId);
-    form.append('phrase_text', phraseText);
-    form.append('language', language);
-    if (userId) form.append('user_id', userId);
-    return request('/enrol', {
+  recognize: async ({ audioBlob, language, userId }) => {
+    const data = await request('/talk/recognize', {
       method: 'POST',
-      form,
+      userId: userId || readFrontendUserId(),
+      requireUser: true,
+      timeoutMs: AI_TIMEOUT_MS,
+      mockOnStatus: [400], // e.g. "No phrases enrolled yet"
+      form: (uid) => {
+        const form = new FormData();
+        form.append('user_id', uid);
+        form.append('audio', audioBlob, audioFileName(audioBlob, 'speech'));
+        if (language) form.append('language', language);
+        return form;
+      },
+      mock: () => ({
+        utterance_id: newId('mock'),
+        transcript: '',
+        guesses: mockGuesses(language || 'en-IN'),
+        is_mock: true,
+      }),
+    });
+    return { ...data, transcript_id: data?.utterance_id, guesses: normalizeGuesses(data?.guesses) };
+  },
+
+  /**
+   * POST /api/talk/confirm – learns from the sample, returns Gnani TTS audio,
+   * alerts caregivers if urgent. While it runs, textToSpeech() waits for its audio.
+   */
+  confirmGuess: (args = {}) => {
+    const key = ttsKey(args.chosenText);
+    const job = confirmRequest(args).then((data) => {
+      rememberTts(args.chosenText, data);
+      if (data?.phrase?.text) rememberTts(data.phrase.text, data);
+      return { ok: true, ...data };
+    });
+    if (key) {
+      pendingTts.set(key, job);
+      job
+        .catch(() => null)
+        .finally(() => {
+          if (pendingTts.get(key) === job) pendingTts.delete(key);
+        });
+    }
+    return job;
+  },
+
+  /**
+   * POST /api/enrolment/record  (form: user_id, phrase_text, category, is_urgent, audio)
+   * Call 3–5 times per phrase.
+   */
+  enrolPhrase: async ({ audioBlob, phraseText, phraseId, category = 'general', isUrgent = false, userId }) => {
+    const data = await request('/enrolment/record', {
+      method: 'POST',
+      userId: userId || readFrontendUserId(),
+      requireUser: true,
+      timeoutMs: AI_TIMEOUT_MS,
+      form: (uid) => {
+        const form = new FormData();
+        form.append('user_id', uid);
+        form.append('phrase_text', phraseText);
+        form.append('category', category || 'general');
+        form.append('is_urgent', String(Boolean(isUrgent)));
+        form.append('audio', audioBlob, audioFileName(audioBlob, 'phrase'));
+        return form;
+      },
       mock: () => {
         mockStore.enrolledCount += 1;
-        return { ok: true, phrase_id: phraseId, samples_recorded: mockStore.enrolledCount };
+        return {
+          phrase: { id: phraseId || newId('p'), text: phraseText },
+          samples_for_phrase: 1,
+          embedding_ok: false,
+        };
       },
     });
+    return {
+      ok: true,
+      ...data,
+      phrase_id: data?.phrase?.id,
+      samples_recorded: data?.samples_for_phrase,
+    };
   },
 
-  /** GET /api/enrol/progress?user_id= → { recorded, required } */
-  getEnrolmentProgress: ({ userId }) =>
-    request('/enrol/progress', {
-      query: { user_id: userId },
-      mock: () => ({ recorded: mockStore.enrolledCount, required: 20 }),
-    }),
+  /** Number of phrases the backend knows for this user (no dedicated endpoint) */
+  getEnrolmentProgress: async ({ userId }) => {
+    const data = await api.getPhrases({ userId });
+    const recorded = data ? (data.count ?? (Array.isArray(data.phrases) ? data.phrases.length : 0)) : mockStore.enrolledCount;
+    return { recorded, required: 20 };
+  },
 
-  /**
-   * POST /api/tts  { text, language, voice, speed }
-   * → audio file (audio/mpeg, audio/wav…) OR JSON { audio_url }
-   * Mock returns null → use speak() below, which falls back to the browser voice.
-   */
-  textToSpeech: ({ text, language = 'hi-IN', voice = 'female', speed = 1 }) =>
-    request('/tts', { method: 'POST', json: { text, language, voice, speed }, mock: null }),
+  /** GET /api/phrases/{user_id} → { phrases } (null in mock mode → use local phrases) */
+  getPhrases: ({ userId }) => request((uid) => `/phrases/${enc(uid)}`, { userId: userId || readFrontendUserId(), mock: null }),
 
-  /** GET /api/phrases?user_id= → { phrases: [...] }  (mock null → use phrases from UserContext) */
-  getPhrases: ({ userId }) => request('/phrases', { query: { user_id: userId }, mock: null }),
+  /** GET /api/history/{user_id} → { items, history } */
+  getHistory: async ({ userId, limit = 50 }) => {
+    const data = await request((uid) => `/history/${enc(uid)}`, {
+      userId: userId || readFrontendUserId(),
+      query: { limit },
+      mock: () => ({ history: [...mockStore.history] }),
+    });
+    const items = normalizeHistory(data?.history ?? data?.items ?? []);
+    return { ...data, items, history: items };
+  },
 
-  /** GET /api/history?user_id= → { items: [{ id, text, language, was_correct, created_at }] } */
-  getHistory: ({ userId }) =>
-    request('/history', { query: { user_id: userId }, mock: () => ({ items: [...mockStore.history] }) }),
-
-  /**
-   * POST /api/alerts/sos  { user_id, name, caregiver_name, caregiver_phone, location, message }
-   * → { ok, alert_id }
-   */
-  sendSOS: ({ userId, name, caregiverName, caregiverPhone, location = null, message }) =>
-    request('/alerts/sos', {
+  /** POST /api/alerts/sos  { user_id, message } */
+  sendSOS: async ({ userId, message }) => {
+    const text = message || 'I need help now';
+    const data = await request('/alerts/sos', {
       method: 'POST',
-      json: {
-        user_id: userId,
-        name,
-        caregiver_name: caregiverName,
-        caregiver_phone: caregiverPhone,
-        location,
-        message: message || 'SOS – needs help now',
-      },
+      userId: userId || readFrontendUserId(),
+      requireUser: true,
+      json: (uid) => ({ user_id: uid, message: text }),
       mock: () => {
-        const alert = {
-          id: newId('al'),
-          type: 'sos',
-          message: message || 'SOS – needs help now',
-          location,
-          status: 'sent',
-          created_at: new Date().toISOString(),
-        };
+        const alert = { id: newId('al'), type: 'sos', message: text, status: 'sent', created_at: new Date().toISOString() };
         mockStore.alerts.unshift(alert);
-        return { ok: true, alert_id: alert.id };
+        return alert;
+      },
+    });
+    return { ok: true, ...data, alert_id: data?.id ?? data?.alert_id };
+  },
+
+  /** Urgent-phrase alert – the backend only has the SOS endpoint, so it is sent through that */
+  sendAlert: ({ userId, message }) => api.sendSOS({ userId, message }),
+
+  /** GET /api/alerts/{user_id} → { alerts } */
+  getAlerts: async ({ userId }) => {
+    const data = await request((uid) => `/alerts/${enc(uid)}`, {
+      userId: userId || readFrontendUserId(),
+      mock: () => ({ alerts: [...mockStore.alerts] }),
+    });
+    return { ...data, alerts: data?.alerts ?? [] };
+  },
+
+  /** POST /api/alerts/{alert_id}/acknowledge */
+  acknowledgeAlert: ({ alertId }) =>
+    request(`/alerts/${enc(alertId)}/acknowledge`, {
+      method: 'POST',
+      mock: () => {
+        const alert = mockStore.alerts.find((a) => a.id === alertId);
+        if (alert) alert.status = 'acknowledged';
+        return alert || { id: alertId, status: 'acknowledged' };
       },
     }),
 
   /**
-   * POST /api/alerts  { user_id, type, message, caregiver_phone }  (non-emergency alerts)
-   * → { ok, alert_id }
+   * Text-to-speech. There is no /tts endpoint: Gnani audio comes back from
+   * /talk/confirm. Returns a playable "data:audio/wav;base64,..." string, or
+   * null (null = caller uses the browser voice).
+   *   1. audio already received for this text → return it
+   *   2. a confirm for this text is running (Talk screen) → wait for its audio
+   *   3. nothing running (e.g. Phrase Cards) → ask the backend to speak it
    */
-  sendAlert: ({ userId, type = 'info', message, caregiverPhone }) =>
-    request('/alerts', {
-      method: 'POST',
-      json: { user_id: userId, type, message, caregiver_phone: caregiverPhone },
-      mock: () => {
-        const alert = { id: newId('al'), type, message, status: 'sent', created_at: new Date().toISOString() };
-        mockStore.alerts.unshift(alert);
-        return { ok: true, alert_id: alert.id };
-      },
-    }),
+  textToSpeech: async ({ text }) => {
+    const key = ttsKey(text);
+    if (!key) return null;
 
-  /** GET /api/alerts?user_id= → { alerts: [...] } */
-  getAlerts: ({ userId }) =>
-    request('/alerts', { query: { user_id: userId }, mock: () => ({ alerts: [...mockStore.alerts] }) }),
+    // Give the Talk screen a moment to start its confirm call.
+    if (!ttsCache.has(key) && !pendingTts.has(key)) await delay(300);
+
+    if (!ttsCache.has(key) && pendingTts.has(key)) {
+      await withTimeout(pendingTts.get(key).catch(() => null), AI_TIMEOUT_MS);
+    }
+
+    if (!ttsCache.has(key) && !pendingTts.has(key) && !shouldSkipBackend()) {
+      try {
+        await withTimeout(api.confirmGuess({ chosenText: String(text).trim() }), AI_TIMEOUT_MS);
+      } catch (err) {
+        console.warn('[VaakSetu API] Backend could not speak this phrase, using browser voice.', err);
+      }
+    }
+
+    return cachedTtsSrc(text);
+  },
 };
 
 /* ---------------- Speaking helpers ---------------- */
@@ -359,37 +682,11 @@ export function speakInBrowser(text, { language = 'hi-IN', speed = 1 } = {}) {
   });
 }
 
-let currentAudio = null;
-
-/**
- * Speak text out loud: tries the backend TTS (Gnani) first,
- * falls back to the browser voice if that's unavailable.
- * Usage: await speak('मुझे पानी चाहिए', { language, voice, speed })
- */
-export async function speak(text, { language = 'hi-IN', voice = 'female', speed = 1 } = {}) {
+/** Speak text with the Gnani voice if possible, otherwise the browser voice. */
+export async function speak(text, { language = 'hi-IN', speed = 1 } = {}) {
   if (!text) return false;
-  try {
-    const result = await api.textToSpeech({ text, language, voice, speed });
-    let src = null;
-    if (result instanceof Blob) src = URL.createObjectURL(result);
-    else if (result && typeof result === 'object' && result.audio_url) src = result.audio_url;
-
-    if (src) {
-      currentAudio?.pause();
-      const audio = new Audio(src);
-      currentAudio = audio;
-      await new Promise((resolve, reject) => {
-        audio.onended = resolve;
-        audio.onpause = resolve;
-        audio.onerror = reject;
-        audio.play().catch(reject);
-      });
-      if (src.startsWith('blob:')) URL.revokeObjectURL(src);
-      return true;
-    }
-  } catch (err) {
-    console.warn('[VaakSetu API] Server TTS failed, using browser voice instead.', err);
-  }
+  const src = await api.textToSpeech({ text });
+  if (src && (await playAudioSrc(src))) return true;
   return speakInBrowser(text, { language, speed });
 }
 
