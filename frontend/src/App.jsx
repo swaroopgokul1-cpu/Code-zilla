@@ -2,8 +2,6 @@ import { useEffect, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, NavLink, useLocation } from 'react-router-dom';
 import { UserProvider, useUser } from './context/UserContext';
 import api, { onModeChange, isUsingMock } from './services/api';
-import PlaceholderOnboarding from './pages/onboarding/PlaceholderOnboarding';
-import PlaceholderCore from './pages/core/PlaceholderCore';
 
 /* ------------------------------------------------------------------
  * AUTO-DISCOVERED PAGES (no merge conflicts!)
@@ -11,32 +9,31 @@ import PlaceholderCore from './pages/core/PlaceholderCore';
  * exact path listed in ROUTES below, with `export default`.
  * If the file exists, it is used. If not, a placeholder is shown.
  * ------------------------------------------------------------------ */
-const pageModules = import.meta.glob('./pages/**/*.jsx', { eager: true });
+import WelcomeScreen from './pages/onboarding/WelcomeScreen';
+import ProfileScreen from './pages/onboarding/ProfileScreen';
+import EnrolmentScreen from './pages/onboarding/EnrolmentScreen';
+import TalkScreen from './pages/core/Talk';
+import PhraseCardsScreen from './pages/core/PhraseCards';
+import {
+  CaregiverAlertsScreen,
+  HistoryScreen,
+  SettingsScreen,
+} from './pages/core/AlertsHistorySettings';
 
 const ROUTES = [
-  { path: '/welcome',   file: './pages/onboarding/Welcome.jsx',   title: 'Welcome & Consent',         owner: 'Jaiyaanth', onboarding: true },
-  { path: '/profile',   file: './pages/onboarding/Profile.jsx',   title: 'Profile & Caregiver Setup', owner: 'Jaiyaanth', onboarding: true },
-  { path: '/enrolment', file: './pages/onboarding/Enrolment.jsx', title: 'Voice Enrolment',           owner: 'Jaiyaanth', onboarding: true },
-  { path: '/talk',      file: './pages/core/Talk.jsx',            title: 'Talk',                      owner: 'Raghav' },
-  { path: '/cards',     file: './pages/core/PhraseCards.jsx',     title: 'Phrase Cards',              owner: 'Raghav' },
-  { path: '/alerts',    file: './pages/caregiver/Alerts.jsx',     title: 'Caregiver Alerts',          owner: 'Teammate' },
-  { path: '/history',   file: './pages/history/History.jsx',      title: 'History & Learning',        owner: 'Teammate' },
-  { path: '/settings',  file: './pages/settings/Settings.jsx',    title: 'Settings',                  owner: 'Teammate' },
+  { path: '/welcome',   component: WelcomeScreen,         title: 'Welcome & Consent' },
+  { path: '/profile',   component: ProfileScreen,         title: 'Profile & Caregiver Setup' },
+  { path: '/enrolment', component: EnrolmentScreen,       title: 'Voice Enrolment' },
+  { path: '/talk',      component: TalkScreen,            title: 'Talk' },
+  { path: '/cards',     component: PhraseCardsScreen,     title: 'Phrase Cards' },
+  { path: '/alerts',    component: CaregiverAlertsScreen, title: 'Caregiver Alerts' },
+  { path: '/history',   component: HistoryScreen,         title: 'History & Learning' },
+  { path: '/settings',  component: SettingsScreen,        title: 'Settings' },
 ];
 
 function resolvePage(route) {
-  const mod = pageModules[route.file];
-  if (mod?.default) return mod.default;
-
-  const Placeholder = route.onboarding ? PlaceholderOnboarding : PlaceholderCore;
-  const expectedFile = route.file.replace('./', 'frontend/src/');
-  function PlaceholderPage() {
-    return <Placeholder title={route.title} owner={route.owner} expectedFile={expectedFile} />;
-  }
-  PlaceholderPage.displayName = `Placeholder(${route.path})`;
-  return PlaceholderPage;
+  return route.component;
 }
-
 const RESOLVED_ROUTES = ROUTES.map((route) => ({ ...route, Component: resolvePage(route) }));
 const ONBOARDING_PATHS = ROUTES.filter((r) => r.onboarding).map((r) => r.path);
 
