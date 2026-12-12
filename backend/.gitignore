@@ -1,0 +1,14 @@
+# Python virtual environment
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets — never push these
+.env
+firebase-key.json
+*serviceAccount*.json
+*-firebase-adminsdk-*.json
+
+# Local demo database + recorded audio (fallback mode)
+local_data/
